@@ -2030,6 +2030,9 @@ function startLiveEdgeKeeper() {
     void (async () => {
       const cacheSecs = await getProperty('demuxer-cache-time')
       if (gen !== loadGeneration) return
+      // Mesma peneira de `noteLiveCacheTime`: uma leitura de descontinuidade
+      // (medido: 95.114 s com timePos 148) nao pode virar linha de "atraso".
+      if (typeof cacheSecs === 'number' && !cacheTimePlausivel(cacheSecs)) return
       let limite = LIVE_MAX_DELAY_PADRAO
       try {
         limite = liveMaxDelaySecs()
@@ -2890,11 +2893,61 @@ let lastTimePosSeen = -1
 function folgaAgora() {
   if (typeof lastCacheTime !== 'number' || lastCacheTime < 0) return -1
   if (typeof lastLiveTimePos !== 'number' || lastLiveTimePos < 0) return -1
+  if (!cacheTimePlausivel(lastCacheTime)) return -1
   return Math.max(0, lastCacheTime - lastLiveTimePos)
+}
+
+/*
+ * LEITURA DE CACHE ABSURDA NAO E BUFFER GRANDE: E DESCONTINUIDADE DE PTS.
+ *
+ * Medido no dev, com o canal tocando normalmente (`timePos` 148,0 e
+ * `timePosParadoMs` 10):
+ *
+ *   heartbeat      cacheTime: 95114.117689    <- 26 horas de "buffer"
+ *   atraso         cacheSecs: 95114.1         limite: 300
+ *
+ * A janela normalizada tem 8 segmentos de ~11 s: o teto LEGITIMO de runway e
+ * ~88 s, mais o readahead. 95 mil segundos nao existe como buffer; o que
+ * aconteceu e o relogio do demuxer pular junto com o `#EXT-X-DISCONTINUITY`
+ * que o proprio manifesto insere quando a sequencia do painel salta.
+ *
+ * O estrago nao e o numero no log: `folgaAgora()` devolve
+ * `cacheTime - timePos`, e o governador de underrun usa exatamente esse valor
+ * para decidir se sobe o readahead. Com 95 mil segundos de "folga" ele conclui
+ * que ha colchao de sobra e nunca age - foi o que o log mostrou em sequencia:
+ *
+ *   governador sem-acao { pausas: 0, degrau: 0 }
+ *
+ * Ou seja: no exato instante em que a origem engasga, o unico mecanismo que
+ * poderia responder esta cego por uma leitura podre. Descartar a leitura (e
+ * nao zerar o estado) mantem o sensor de silencio honesto: o proximo evento
+ * valido rearma tudo, como aconteceu no heartbeat seguinte (cacheTime 179,17
+ * contra timePos 163,02 -> runway real de 16 s).
+ */
+const LIVE_CACHE_RUNWAY_MAX_SECS = 240
+
+let cacheSuspeitoAvisado = false
+
+function cacheTimePlausivel(secs) {
+  if (typeof secs !== 'number' || !Number.isFinite(secs) || secs < 0) return false
+  if (typeof lastLiveTimePos !== 'number' || lastLiveTimePos < 0) return true
+  return secs - lastLiveTimePos <= LIVE_CACHE_RUNWAY_MAX_SECS
 }
 
 function noteLiveCacheTime(secs) {
   if (!liveMode || typeof secs !== 'number') return
+  if (!cacheTimePlausivel(secs)) {
+    if (!cacheSuspeitoAvisado) {
+      cacheSuspeitoAvisado = true
+      log.warn('stur', 'leitura de cache descartada; descontinuidade de pts', {
+        cacheSecs: Number(secs.toFixed(1)),
+        timePos: typeof lastLiveTimePos === 'number' ? Number(lastLiveTimePos.toFixed(2)) : null,
+        tetoRunway: LIVE_CACHE_RUNWAY_MAX_SECS,
+        observacao: 'valor nao entra em folgaAgora(); proxima leitura valida rearma',
+      })
+    }
+    return
+  }
   if (secs !== lastCacheTime) {
     lastCacheTime = secs
     lastCacheTimeAt = Date.now()
@@ -4595,6 +4648,9 @@ function startRaiseTimer() {
       log.info('stats', 'heartbeat', {
         timePos: lastLiveTimePos,
         cacheTime: lastCacheTime,
+        // Runway real (cache menos playhead). E o numero que o governador usa;
+        // `cacheTime` sozinho nao responde "quanto tenho a frente".
+        folgaSecs: folgaAgora(),
         timePosParadoMs: lastLiveTimePosAt > 0 ? Date.now() - lastLiveTimePosAt : -1,
         cacheParadoMs: lastCacheTimeAt > 0 ? Date.now() - lastCacheTimeAt : -1,
         modo: currentLoadMode,
@@ -4791,16 +4847,38 @@ async function openUrl(win, url, startTime = 0, bounds = null, opts = {}) {
     }
   }
 
-  const rawFirst = await loadStream(url, startSec, 'raw')
-  if (gen !== loadGeneration) {
-    nextLoadSoft = false
-    return null
-  }
-  if (rawFirst) {
-    playUrl = rawFirst
-    usedMode = 'raw'
-  } else {
-    for (const mode of loadModeOrder(liveMode)) {
+  /*
+   * LIVE = `normalize` PRIMEIRO. VOD continua com o cru na frente.
+   *
+   * Por que o live mudou de ordem (medido, nao suposto — detalhe completo em
+   * `live-load-policy.cjs`):
+   *
+   *   O painel nao publica playlist HLS canonica. 24 pedidos a 1,5s do mesmo
+   *   canal devolveram 24 conjuntos de URL distintos, zero sobreposicao entre
+   *   respostas consecutivas. O demuxer HLS do ffmpeg identifica segmento pelo
+   *   NUMERO DE SEQUENCIA, entao ele acredita que ja baixou o que veio e para
+   *   de buscar:
+   *
+   *     t=0    time-pos 48.07   demuxer-cache-time 56.30
+   *     t=16   time-pos 60.05   demuxer-cache-time 59.97   <- PARA
+   *     CONGELA com buffer 100%
+   *
+   *   O `raw` "abre" nesse cenario: o `loadfile` responde ok e o mpv entrega
+   *   quadro. Como ele nao FALHA, a cadeia antiga nunca chegava no normalizer —
+   *   exatamente a peca feita para o problema. O canal congelava, o sensor de
+   *   socket morto (20s) matava o processo, reabria cru, congelava no mesmo
+   *   ponto: o ciclo de "reiniciando e travando".
+   *
+   *   Com o normalizer na frente, medido no mpv: 361s continuos, `piorParado=4s`,
+   *   zero congelamento, `time-pos` de 67.92 para 416.34.
+   *
+   * A ordem continua vindo de `loadModeOrder(true)` = ['normalize','direct',
+   * 'ffmpeg'], entao painel que serve playlist canonica de verdade (onde o
+   * normalizer e so um intermediario) e o caso de proxy local fora do ar caem no
+   * `direct`/`ffmpeg` como sempre. Nada aqui e caminho unico.
+   */
+  if (liveMode) {
+    for (const mode of loadModeOrder(true)) {
       const url2 = await loadStream(url, startSec, mode)
       if (gen !== loadGeneration) {
         nextLoadSoft = false
@@ -4810,6 +4888,29 @@ async function openUrl(win, url, startTime = 0, bounds = null, opts = {}) {
         playUrl = url2
         usedMode = mode
         break
+      }
+    }
+  } else {
+    const rawFirst = await loadStream(url, startSec, 'raw')
+    if (gen !== loadGeneration) {
+      nextLoadSoft = false
+      return null
+    }
+    if (rawFirst) {
+      playUrl = rawFirst
+      usedMode = 'raw'
+    } else {
+      for (const mode of loadModeOrder(liveMode)) {
+        const url2 = await loadStream(url, startSec, mode)
+        if (gen !== loadGeneration) {
+          nextLoadSoft = false
+          return null
+        }
+        if (url2) {
+          playUrl = url2
+          usedMode = mode
+          break
+        }
       }
     }
   }
@@ -4866,6 +4967,7 @@ async function start(win, url, startTime = 0, bounds = null, opts = {}) {
   lastLiveTimePosAt = 0
   lastCacheTime = -1
   lastCacheTimeAt = Date.now()
+  cacheSuspeitoAvisado = false
   liveStallRecoverCount = 0
   // Zera o contador de canal morto: `start` é o início de uma tentativa nova,
   // e o histórico de frustração do canal anterior não vale contra este.

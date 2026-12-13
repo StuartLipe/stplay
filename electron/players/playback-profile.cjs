@@ -56,7 +56,46 @@ const { liveMaxBytes, descreverLiveBuffer } = require('./live-buffer-limits.cjs'
  */
 const LIVE_CACHE_SECS = 8
 const LIVE_CACHE_PAUSE_WAIT = 2
-const LIVE_READAHEAD_SECS = 16
+
+/*
+ * O RUNWAY DO LIVE E ESTE NUMERO, e o `demuxer-readahead-secs` e o unico
+ * parafuso que mexe no atraso do ao vivo sem tocar em `live_start_index`.
+ *
+ * Medido no dev (heartbeat de 5 s, canal 8027488):
+ *
+ *   timePos 163,02  cacheTime 179,18  ->  folga 16,18 s
+ *
+ * Ou seja: `folgaAgora()` media exatamente `demuxer-readahead-secs`. Nao era
+ * coincidencia — o mpv enche o cache ate o readahead e para. Todo o resto do
+ * buffer (os ~52 s de `buffer_min`) fica atras do playhead, nao na frente dele.
+ *
+ * POR QUE NAO DESCER MAIS. O segmento deste painel tem ~11 s (janela de 8
+ * segmentos = ~88 s). Readahead abaixo da duracao de UM segmento faz o mpv
+ * chegar na borda antes do proximo segmento existir — e a origem entrega em
+ * rajada, um segmento a cada ~10 s. Seria trocar 4 s de atraso por congelamento
+ * a cada rajada, que e exatamente o trade que `live_start_index=-1` ja perdeu
+ * feio (66 congelamentos medidos contra 0 em -2).
+ *
+ * 14 s = um segmento + 3 s de margem. `STPLAY_LIVE_READAHEAD_SECS` permite o
+ * A/B sem editar codigo; `STPLAY_LIVE_CACHE_SECS` idem para o piso.
+ */
+function envNum(name, padrao, min, max) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return padrao
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < min || n > max) return padrao
+  return n
+}
+
+const LIVE_READAHEAD_SECS = 14
+
+function liveCacheSecs() {
+  return envNum('STPLAY_LIVE_CACHE_SECS', LIVE_CACHE_SECS, 2, 60)
+}
+
+function liveReadaheadSecs() {
+  return envNum('STPLAY_LIVE_READAHEAD_SECS', LIVE_READAHEAD_SECS, 6, 60)
+}
 /*
  * `LIVE_MAX_BYTES` foi REMOVIDO de proposito. Era um literal `96MiB` que nao
  * era usado por nada: o perfil manda `formatBytes(liveMaxBytes())`, que vem do
@@ -84,8 +123,8 @@ function profileFor(live, softZap) {
       ['cache-pause-initial', true],
       ['cache-pause', true],
       ['cache-pause-wait', LIVE_CACHE_PAUSE_WAIT],
-      ['cache-secs', LIVE_CACHE_SECS],
-      ['demuxer-readahead-secs', LIVE_READAHEAD_SECS],
+      ['cache-secs', liveCacheSecs()],
+      ['demuxer-readahead-secs', liveReadaheadSecs()],
       ['demuxer-max-bytes', formatBytes(liveMaxBytes())],
       ['network-timeout', networkTimeoutSecs(true)],
       // A/V sync: stream tem drift de timestamp e sample rate inconsistente
@@ -151,6 +190,8 @@ module.exports = {
   diffProfile,
   commitApplied,
   LIVE_CACHE_SECS,
+  liveCacheSecs,
+  liveReadaheadSecs,
   LIVE_CACHE_PAUSE_WAIT,
   LIVE_READAHEAD_SECS,
   // (sem LIVE_MAX_BYTES: literal morto removido, ver acima)
