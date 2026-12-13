@@ -147,7 +147,14 @@ export default defineConfig({
     strictPort: true,
     open: false,
     watch: {
-      ignored: ['**/release/**', '**/dist/**'],
+      /*
+       * `resources/` fica de fora porque o mpv.exe (118 MiB) e ABERTO pelo
+       * processo do Electron durante o `npm run desktop`. O watcher do Vite
+       * tenta observar o binario, leva `EBUSY: resource busy or locked` e o
+       * servidor morre — levando o app junto. Nada em `resources/` e codigo
+       * que o HMR precise ver.
+       */
+      ignored: ['**/release/**', '**/dist/**', '**/resources/**'],
     },
   },
 })
