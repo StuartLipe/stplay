@@ -50,12 +50,41 @@ for (const [key, label] of [['nsis', 'instalador'], ['portable', 'portatil']]) {
   }
 }
 
-// 3. Nomes de instalador precisam carregar a versao (1.0.4/1.0.5 sao indistinguiveis hoje).
-for (const key of ['shortcutName', 'uninstallDisplayName']) {
-  const value = pkg.build?.nsis?.[key] ?? ''
-  if (!value.includes(version)) {
-    fail(`build.nsis.${key} e "${value}" e nao contem a versao ${version}`)
-  }
+/*
+ * 3. Identidade do atalho: ESTAVEL. Versao no nome do uninstaller: OBRIGATORIA.
+ *
+ * A regra antiga exigia a versao nos DOIS campos, e ela mesma introduzia o
+ * defeito que deveria evitar. Num PC de usuario que atualiza (o caminho do
+ * auto-update), o NSIS cria um `.lnk` novo a cada release:
+ *
+ *   ST PLAY 1.0.6.lnk   ->  ST PLAY 1.0.7.lnk  ->  ST PLAY 1.0.8.lnk
+ *
+ * O instalador nao conhece o nome do atalho da versao anterior - ele so
+ * sobrescreve o que tem o MESMO nome. Resultado: a area de trabalho acumula um
+ * atalho por atualizacao, e o usuario clica no de 1.0.6 sem entender por que
+ * "nao atualizou".
+ *
+ * `shortcutName` e string literal (sem macro), entao tem de ser estavel.
+ * `uninstallDisplayName` aceita macro do electron-builder e o default da
+ * propria ferramenta e `${productName} ${version}` - usar a macro mantem o
+ * nome correto no Painel de Controle sem editar o package.json a cada release.
+ */
+const shortcut = pkg.build?.nsis?.shortcutName ?? ''
+if (!shortcut) {
+  fail('build.nsis.shortcutName ausente - sem ele o atalho sai de um default e o nome muda sozinho')
+} else if (/\d+\.\d+\.\d+/.test(shortcut)) {
+  fail(
+    `build.nsis.shortcutName e "${shortcut}" e carrega versao - ` +
+      'a area de trabalho acumula um atalho por atualizacao. Deixe "ST PLAY".',
+  )
+}
+
+const uninstallName = pkg.build?.nsis?.uninstallDisplayName ?? ''
+if (!uninstallName.includes(version) && !uninstallName.includes('${version}')) {
+  fail(
+    `build.nsis.uninstallDisplayName e "${uninstallName}" e nao contem a versao ${version} ` +
+      'nem a macro ${version} - o Painel de Controle mostraria a versao errada',
+  )
 }
 
 // 4. Os artefatos publicados precisam continuar intactos.
